@@ -1,0 +1,37 @@
+# CIFAR-10 × SimpleCNN. Each optimizer shares its five settings across all seven conditions.
+experiment_name: cifar10_simplecnn_early_selection_pilot
+
+data:
+  datasets: [cifar10]
+  root: datasets
+
+models:
+  - name: simplecnn
+    epochs: 30
+
+training:
+  batch_size: 128
+  scheduler: constant
+  num_runs: 3  # Independent confirmation seeds.
+
+optimizers:
+  - sgd_nesterov
+  - adamw
+  - lamb
+  - lion
+  - muon_adamw
+
+search:
+  n_trials: 5
+  top_k: 5  # Recheck every eligible setting in the pilot.
+  recheck_runs: 3
+
+selection:
+  # Compare validation rankings at epochs 2, 3, 6, 9 and 15 with the full 30 epochs.
+  early_percent: [5, 10, 20, 30, 50]
+  parameter_source: [clean, per_scenario]
+
+noise:
+  clean: true
+  gaussian: [0.04, 0.08, 0.10]
+  salt_pepper: [0.01, 0.03, 0.07]

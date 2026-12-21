@@ -19,6 +19,7 @@ from src.config import (
     TunerConfig,
 )
 from src.models.simple_cnn import SimpleCNN
+from tests.series import write_series
 
 NUM_CLASSES = 10
 IMAGE_SIZE = 32
@@ -132,3 +133,8 @@ def sample_config_path(tmp_path, sample_config_dict):
 def sample_experiment_config(sample_config_dict):
     """Fully parsed ExperimentConfig instance."""
     return ExperimentConfig(**sample_config_dict)
+
+
+@pytest.fixture
+def expanded_series(tmp_path):
+    return write_series(tmp_path / "expanded", expanded=True)

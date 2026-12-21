@@ -31,6 +31,8 @@ class TestExperimentRunner:
         runner = ExperimentRunner(sample_config_path, model_reg, opt_reg)
         model = runner._get_model()
         assert isinstance(model, SimpleCNN)
+        expected = "cuda" if torch.cuda.is_available() else "cpu"
+        assert runner.device.type == next(model.parameters()).device.type == expected
 
     @patch("src.experiment.runner.mlflow")
     def test_get_criterion(self, mock_mlflow, sample_config_path, mock_registries):

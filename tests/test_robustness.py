@@ -75,7 +75,10 @@ class TestRunComparativeRobustnessEvaluation:
         registry = {"SGD": torch.optim.SGD}
         run_comparative_robustness_evaluation("config.yaml", registry)
 
+        expected = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        mock_mlflow.pytorch.load_model.assert_called_once_with(mock_find_uri.return_value, map_location=expected)
         assert mock_eval.call_count == 2
+        assert all(call.args[2] == expected for call in mock_eval.call_args_list)
 
     @patch("src.experiment.robustness.get_dataloaders")
     @patch("src.experiment.robustness.evaluate_model")

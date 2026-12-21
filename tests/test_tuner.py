@@ -117,9 +117,56 @@ class TestHyperparameterTuner:
         params = tuner._suggest_sgd_params(trial)
         assert params["nesterov"] is True
 
-    def test_tune_runs(self, tuner):
+    def test_tune_runs(self, tuner, monkeypatch):
         """Running tune with 2 trials should return a dict with valid lr and momentum."""
+        import optuna
+
+        assert tuner.device.type == ("cuda" if torch.cuda.is_available() else "cpu")
+        study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=42))
+        monkeypatch.setattr(optuna, "create_study", lambda **kwargs: study)
         best_params = tuner.tune(n_trials=2, timeout=60)
         assert "lr" in best_params
         assert "momentum" in best_params
         assert best_params["lr"] > 0
+
+
+def test_tuning_continues_after_numerical_failure(tuner, monkeypatch):
+    import optuna
+
+    from src.training import tuner as module
+    from src.training.evaluate import NonfiniteEvaluation
+
+    study = optuna.create_study(direction="maximize")
+    monkeypatch.setattr(optuna, "create_study", lambda **kwargs: study)
+    for lr in (-1.0, -3.0):
+        study.enqueue_trial(dict(lr_log10=lr, momentum=0.8, wd_log10=-4.0))
+    evaluate = module.evaluate_model
+
+    def fail_once(*args):
+        monkeypatch.setattr(module, "evaluate_model", evaluate)
+        raise NonfiniteEvaluation("nonfinite_logits", 4)
+
+    monkeypatch.setattr(module, "evaluate_model", fail_once)
+    assert tuner.tune(n_trials=2)["lr"] == pytest.approx(0.001)
+    assert [t.state.name for t in study.trials] == ["FAIL", "COMPLETE"]
+
+
+@pytest.mark.parametrize("error", [OSError, FloatingPointError, torch.OutOfMemoryError])
+def test_tuning_does_not_ignore_technical_errors(tuner, monkeypatch, error):
+    def fail(trial):
+        raise error("technical failure")
+
+    monkeypatch.setattr(tuner, "objective", fail)
+    with pytest.raises(error, match="technical failure"):
+        tuner.tune(n_trials=2)
+
+
+def test_tuning_requires_a_valid_trial(tuner, monkeypatch):
+    from src.training.evaluate import NonfiniteEvaluation
+
+    def fail(trial):
+        raise NonfiniteEvaluation("nonfinite_loss", 4)
+
+    monkeypatch.setattr(tuner, "objective", fail)
+    with pytest.raises(ValueError, match="No successful validation trials"):
+        tuner.tune(n_trials=2)

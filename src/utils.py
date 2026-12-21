@@ -1,5 +1,11 @@
+import hashlib
+import json
 import logging
 import random
+from array import array
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -7,7 +13,7 @@ import torch
 SPLIT_RANDOM_STATE = 42
 
 
-def setup_logging(level: int = logging.INFO, log_file: str = "experiment.log") -> None:
+def setup_logging(level: int = logging.INFO, log_file: str | None = "experiment.log") -> None:
     """
     Configures root logger to write to both console and a log file.
 
@@ -27,6 +33,8 @@ def setup_logging(level: int = logging.INFO, log_file: str = "experiment.log") -
     console.setFormatter(formatter)
     root.addHandler(console)
 
+    if log_file is None:
+        return
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
@@ -72,3 +80,28 @@ def set_random_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+
+
+def _encode(obj: Any) -> Any:
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
+    if isinstance(obj, array):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(type(obj).__name__)
+
+
+def canonical(value: Any) -> str:
+    return json.dumps(
+        value, default=_encode, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def checksum(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()

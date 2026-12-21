@@ -3,10 +3,10 @@ import torch.nn as nn
 
 
 class SimpleCNN(nn.Module):
-    def __init__(self, num_classes: int):
+    def __init__(self, num_classes: int, input_channels: int = 3):
         super(SimpleCNN, self).__init__()
         self.features = nn.Sequential(
-            nn.Conv2d(3, 16, kernel_size=3, padding=1),
+            nn.Conv2d(input_channels, 16, kernel_size=3, padding=1),
             nn.ReLU(),
             nn.BatchNorm2d(16),
             nn.MaxPool2d(2, 2),
@@ -26,6 +26,16 @@ class SimpleCNN(nn.Module):
             nn.Dropout(0.5),
             nn.Linear(512, num_classes),
         )
+
+    @property
+    def input_conv(self) -> nn.Module:
+        return self.features[0]
+
+    @staticmethod
+    def block_name(layer: str) -> str:
+        if layer.startswith("features."):
+            return f"features{int(layer.split('.')[1]) // 4 + 1}"
+        return "classifier"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.features(x)

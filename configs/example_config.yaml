@@ -1,82 +1,172 @@
-mlflow:
-  experiment_name: "{model_name}_{dataset_name}"  # MLflow experiment name
+# Early selection example. Copy this file and choose a new experiment_name for a fresh run.
+# The shared component definitions are at the end of this file.
+# The same name resumes compatible work in results/<experiment_name>/.
+experiment_name: example_early_selection
 
 data:
-  dataset_name: "YourDataset"                          # Dataset name
-  clean_data_path: "path/to/raw/data"                  # Path to raw images
-  preprocessed_root_path: "path/to/preprocessed/data"  # Where to save noisy datasets
-  scenario_folder_template: "YourDataset_{scenario_name}" # Template for noisy dataset folder names
-  num_classes: 10                                       # Number of classes in the dataset
-  image_size: 128                                        # Target image size (square), e.g. 128 for Animals10, 32 for CIFAR10
-  num_workers: 2                                         # Number of DataLoader worker processes
-  pin_memory: false                                      # Set to true if running on GPU
-  debug_subset_size: 100                                 # For quick test runs (can be removed)
+  # Select any of cifar10, cifar100, svhn and gtsrb. All selected models use the same splits.
+  datasets: [cifar10]
+  root: datasets  # Raw data and preprocessed/ cache. Relative paths start at the project root.
+  # Optional loader overrides. Defaults are 4 workers and pinned memory on CUDA, 0 and false on CPU.
+  # num_workers: 2
+  # pin_memory: true
 
-model:
-  name: "SimpleCNN"   # Model name from MODEL_REGISTRY in run.py
-  params:
-    num_classes: 10
+# List each architecture once. Its full epoch budget also sets its early selection horizons.
+models:
+  - name: simplecnn
+    epochs: 30
+  # - name: resnet18
+  #   epochs: 100
 
 training:
-  epochs: 12
-  batch_size: 64
-  target_loss: 0.4    # Target loss for convergence time tracking
-  criterion: "CrossEntropyLoss"
-  num_runs: 3         # Number of runs for averaging results
-  save_model_mode: "best"  # best — save best model, all — save all, none — don't save
-  early_stopping_patience: 3  # stop if val accuracy doesn't improve for N epochs (0 to disable)
-  early_stopping_metric: "accuracy"  # metric to monitor: accuracy, f1_score, precision, recall
-  scheduler:
-    name: "constant"       # constant | cosine | linear
-    warmup_ratio: 0.0      # fraction of total epochs for linear warmup (0 to disable)
-    min_lr_ratio: 0.1      # minimum LR as fraction of learning_rate
-  use_tuner: false         # if true, runs Optuna before experiments
-  tuner:
-    n_trials: 50
-    timeout: null           # max time in seconds (null = unlimited)
-    tune_scenarios:         # scenarios to run tuning on (others get nearest neighbor params)
-      - "no_noise"
+  batch_size: 128  # Keep the last partial batch.
+  scheduler: constant  # Keep the sampled learning rates constant.
+  num_runs: 3  # Independent confirmation seeds after selection. The full series uses 30.
+  # early_stopping: false  # Fixed by the protocol. Keep this line commented out.
+  # Each model runs for its full epoch budget so all horizons can be compared.
+  # This config accepts neither early_stopping nor early_stopping_patience.
 
-robustness:
-  trained_on_scenario: "no_noise"  # Scenario used to train the reference model for robustness evaluation
+# The runner builds all dataset x model x optimizer combinations.
+# Muon updates hidden convolution weights. AdamW updates the remaining parameters.
+optimizers:
+  - sgd_nesterov
+  - adamw
+  - lamb
+  - lion
+  - muon_adamw
 
-grid_search:
+search:
+  n_trials: 5  # One saved grid per optimizer, shared across every pair, noise level and horizon.
+  top_k: 5  # Rank by validation for each combination and horizon. Use 3 <= top_k <= n_trials.
+  recheck_runs: 3  # Fresh seeds for the union of shortlists. Screening uses one separate seed.
+
+selection:
+  # Adjust early_percent to rank candidates at earlier epochs without stopping training.
+  # Percentages round up to distinct epochs below the full horizon, which is always included.
+  early_percent: [5, 10, 20, 30, 50]
+  # clean transfers clean-selected settings to every condition.
+  # per_scenario selects settings on matching validation noise. Use either or both.
+  parameter_source: [clean, per_scenario]
+
+# Each level defines a separate condition, applied before normalization.
+# These seven conditions also form the columns of the final 7 x 7 test matrix.
+noise:
+  clean: true  # Required reference.
+  gaussian: [0.04, 0.08, 0.10]  # Standard deviations on the [0, 1] scale.
+  salt_pepper: [0.01, 0.03, 0.07]  # Fraction of pixels selected for replacement.
+
+
+# Component catalog. For multiple series, you can move the contents of this section
+# into a sibling components.yaml and remove the entire components section here.
+components:
+  datasets:
+    cifar10:
+      raw_directory: cifar-10
+      classes: 10
+      image_size: 32
+      input_channels: 3
+      train_size: 45000
+      val_size: 4744
+      panel_size: 256
+      test_size: 10000
+      data_source: png_v1_checked
+      directory_template: 'CIFAR10_{scenario_name}'
+      normalization: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
+      augmentations: []
+    cifar100:
+      raw_directory: cifar-100
+      classes: 100
+      image_size: 32
+      input_channels: 3
+      train_size: 45000
+      val_size: 4744
+      panel_size: 256
+      test_size: 10000
+      data_source: png_v1_checked
+      directory_template: 'CIFAR100_{scenario_name}'
+      normalization: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
+      augmentations: []
+    svhn:
+      raw_directory: svhn-png
+      classes: 10
+      image_size: 32
+      input_channels: 3
+      train_size: 65931
+      val_size: 7070
+      panel_size: 256
+      test_size: 26032
+      data_source: png_v1_checked
+      directory_template: 'SVHN_{scenario_name}'
+      normalization: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
+      augmentations: []
+    gtsrb:
+      raw_directory: gtsrb-png
+      classes: 43
+      image_size: 32
+      input_channels: 3
+      train_size: 34019
+      val_size: 3900
+      panel_size: 1290
+      test_size: 12630
+      data_source: png_v1_checked
+      directory_template: 'GTSRB_{scenario_name}'
+      normalization: {mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}
+      augmentations: []
+  models:
+    simplecnn:
+      implementation: SimpleCNN
+    resnet18:
+      implementation: ResNet18
+
+  # Implementation names are registry keys. draw_order specifies the sampling order.
+  # pow10_uniform means 10 ** Uniform(low, high).
   optimizers:
-    - name: "SGD"     # Optimizer name from OPTIMIZER_REGISTRY in run.py
-      params:         # used when use_tuner: false
-        lr: 0.01
-        momentum: 0.9
-        nesterov: true
-        weight_decay: 0.0001
-      search_space:   # used when use_tuner: true (ranges for Optuna)
-        lr_log10: [-4, 0]
-        momentum: [0.5, 0.99]
-        wd_log10: [-6, -3.3]
-    - name: "Adam"
-      params:
-        lr: 0.001
-      search_space:
-        lr_log10: [-5, -2]
-        beta1: [0.8, 0.99]
-        beta2: [0.9, 0.999]
-        wd_log10: [-6, -3]
-    # - name: "LAMB"  # Add more optimizers as needed
-    #   params:
-    #     lr: 0.003
-    #   search_space:
-    #     lr_log10: [-4, -1]
-    #     beta1: [0.8, 0.99]
-    #     beta2: [0.9, 0.999]
-    #     wd_log10: [-5, -2]
-
-  noise_scenarios:
-    no_noise: []            # Clean data (required scenario)
-    gaussian_0.05:          # Scenario name
-      - name: "GaussianNoiseAdder"    # Class name from NOISE_REGISTRY in run.py
-        params:
-          mean: 0.0
-          std: 0.05
-    salt_pepper_0.03:
-      - name: "SaltAndPepperNoiseAdder"
-        params:
-          amount: 0.03
+    sgd_nesterov:
+      implementation: torch.optim.SGD
+      fixed: {nesterov: true, dampening: 0}
+      draw_order: [lr, momentum, weight_decay]
+      space:
+        lr: [pow10_uniform, -4, -0.5]
+        momentum: [uniform, 0.5, 0.99]
+        weight_decay: [pow10_uniform, -6, -3.3]
+    adamw:
+      implementation: torch.optim.AdamW
+      fixed: {eps: 1.0e-8, amsgrad: false}
+      draw_order: [lr, beta1, beta2, weight_decay]
+      space:
+        lr: [pow10_uniform, -5, -2]
+        beta1: [uniform, 0.8, 0.99]
+        beta2: [uniform, 0.9, 0.999]
+        weight_decay: [pow10_uniform, -5, -1]
+    lamb:
+      implementation: torch_optimizer.Lamb
+      fixed: {eps: 1.0e-6, clamp_value: 10, adam: false, debias: false}
+      draw_order: [lr, beta1, beta2, weight_decay]
+      space:
+        lr: [pow10_uniform, -4, -1]
+        beta1: [uniform, 0.8, 0.99]
+        beta2: [uniform, 0.9, 0.999]
+        weight_decay: [pow10_uniform, -5, -2]
+    lion:
+      implementation: lion_google_reference
+      fixed: {}
+      draw_order: [lr, beta1, beta2, weight_decay]
+      space:
+        lr: [pow10_uniform, -6, -3]
+        beta1: [uniform, 0.85, 0.95]
+        beta2: [uniform, 0.97, 0.999]
+        weight_decay: [pow10_uniform, -4, 0]
+    muon_adamw:
+      implementation: single_device_muon_conv_plus_torch_adamw
+      fixed:
+        muon: {momentum: 0.95, nesterov: true, ns_steps: 5}
+        adamw: {betas: [0.9, 0.999], eps: 1.0e-8, amsgrad: false}
+      groups:
+        muon: hidden_convs
+        adamw: complement
+      draw_order: [muon_lr, muon_weight_decay, adamw_lr, adamw_weight_decay]
+      space:
+        muon_lr: [pow10_uniform, -3, -1.3]
+        muon_weight_decay: [pow10_uniform, -5, -1]
+        adamw_lr: [pow10_uniform, -5, -2]
+        adamw_weight_decay: [pow10_uniform, -5, -1]

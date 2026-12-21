@@ -3,74 +3,45 @@ import os
 import random
 import shutil
 import time
-import urllib.error
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
 import torchvision
 import torchvision.transforms as transforms
+from filelock import FileLock
 from PIL import Image
-from torch.utils.data import DataLoader, Subset, random_split
-from torchvision.datasets import CIFAR10
+from torch.utils.data import DataLoader, Dataset, Subset, random_split
 from tqdm import tqdm
 
-from src.config import load_config
-from src.types import NoiseRegistry
+from src.config import EarlySelectionConfig, Gaussian, SaltPepper, load_config
+from src.data import cache
+from src.data.cache import seed_for
+from src.data.datasets import DATASET_REGISTRY, _split_indices
+from src.data.datasets import prepare_cifar10 as prepare_cifar10
+from src.registry import NOISE_REGISTRY
+from src.types import Batch, Copies, DataManifest, IDs, NoiseRegistry, NoiseTransform
 
 logger = logging.getLogger(__name__)
-
-CIFAR10_CLASSES = [
-    "airplane",
-    "automobile",
-    "bird",
-    "cat",
-    "deer",
-    "dog",
-    "frog",
-    "horse",
-    "ship",
-    "truck",
-]
-
-
-def prepare_cifar10(target_path: str) -> None:
-    """
-    Downloads CIFAR-10 via torchvision and saves it in ImageFolder format
-    with official train/test split preserved: target_path/train/{class}/ and
-    target_path/test/{class}/. Skips if target_path already exists.
-
-    Args:
-        target_path: Directory where the ImageFolder structure will be created.
-    """
-    if os.path.exists(target_path):
-        logger.info("CIFAR-10 dataset already prepared at '%s'. Skipping.", target_path)
-        return
-
-    logger.info("Downloading and preparing CIFAR-10 to '%s'...", target_path)
-
-    for split_name, train_flag in [("train", True), ("test", False)]:
-        try:
-            dataset = CIFAR10(root="/tmp/cifar10_raw", train=train_flag, download=True)
-        except urllib.error.URLError as e:
-            raise RuntimeError(
-                f"Failed to download CIFAR-10: {e}\n"
-                "Fix SSL certificates with one of:\n"
-                '  export SSL_CERT_FILE=$(python -c "import certifi; print(certifi.where())")\n'
-                "  pip install certifi  # if not installed"
-            ) from e
-
-        for idx, (img, label) in enumerate(tqdm(dataset, desc=f"  CIFAR-10 {split_name}")):
-            class_name = CIFAR10_CLASSES[label]
-            class_dir = os.path.join(target_path, split_name, class_name)
-            os.makedirs(class_dir, exist_ok=True)
-            img.save(os.path.join(class_dir, f"{idx:05d}.png"))
-
-    logger.info("CIFAR-10 prepared: %s", target_path)
 
 
 def _has_split_subdirs(path: str) -> bool:
     """Checks if the dataset directory has train/ and test/ subdirectories."""
     return os.path.isdir(os.path.join(path, "train")) and os.path.isdir(os.path.join(path, "test"))
+
+
+def _png_transform(image_size: int, noise_transforms: list[NoiseTransform]) -> transforms.Compose:
+    """Apply noise in [0, 1] before quantizing the result to RGB PNG."""
+    return transforms.Compose(
+        [
+            transforms.Resize((image_size, image_size)),
+            transforms.ToTensor(),
+            *noise_transforms,
+            transforms.ToPILImage(),
+        ]
+    )
 
 
 def _process_imagefolder(
@@ -139,14 +110,7 @@ def generate_noisy_datasets(
         logger.info("Generating dataset '%s' in '%s'...", scenario_name, target_path)
 
         noise_transforms = [noise_registry[n.name](**n.params) for n in noise_config]
-        transform_pipeline = transforms.Compose(
-            [
-                transforms.Resize((image_size, image_size)),
-                transforms.ToTensor(),
-                *noise_transforms,
-                transforms.ToPILImage(),
-            ]
-        )
+        transform_pipeline = _png_transform(image_size, noise_transforms)
 
         if has_splits:
             for split in ("train", "test"):
@@ -211,14 +175,7 @@ def generate_datasets_on_drive(config_path: str, noise_registry: NoiseRegistry) 
         logger.info("Generating dataset '%s' locally in '%s'...", scenario_name, local_temp)
 
         noise_transforms = [noise_registry[n.name](**n.params) for n in noise_config]
-        transform_pipeline = transforms.Compose(
-            [
-                transforms.Resize((image_size, image_size)),
-                transforms.ToTensor(),
-                *noise_transforms,
-                transforms.ToPILImage(),
-            ]
-        )
+        transform_pipeline = _png_transform(image_size, noise_transforms)
 
         if has_splits:
             for split in ("train", "test"):
@@ -256,6 +213,30 @@ def _worker_init_fn(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % 2**32
     np.random.seed(worker_seed)
     random.seed(worker_seed)
+
+
+def _normalize(mean: list[float], std: list[float]) -> transforms.Compose:
+    return transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean=mean, std=std)])
+
+
+def _make_loader(
+    data: Dataset,
+    batch_size: int,
+    num_workers: int,
+    pin_memory: bool,
+    *,
+    seed: int | None = None,
+    shuffle: bool = False,
+) -> DataLoader:
+    return DataLoader(
+        data,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        generator=torch.Generator().manual_seed(seed) if seed is not None else None,
+        worker_init_fn=_worker_init_fn,
+    )
 
 
 def get_dataloaders(
@@ -304,43 +285,18 @@ def get_dataloaders(
 
     logger.info("Loading data from: %s", data_path)
 
-    transform = transforms.Compose(
-        [transforms.ToTensor(), transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])]
-    )
+    transform = _normalize([0.5] * 3, [0.5] * 3)
 
     if _has_split_subdirs(data_path):
         train_data, val_data, test_data = _load_presplit_dataset(data_path, transform, random_state, subset_size)
     else:
         train_data, val_data, test_data = _load_and_split_dataset(data_path, transform, random_state, subset_size)
 
-    generator = torch.Generator().manual_seed(random_state)
-    train_loader = DataLoader(
-        train_data,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        generator=generator,
-        worker_init_fn=_worker_init_fn,
+    return (
+        _make_loader(train_data, batch_size, num_workers, pin_memory, seed=random_state, shuffle=True),
+        _make_loader(val_data, batch_size, num_workers, pin_memory),
+        _make_loader(test_data, batch_size, num_workers, pin_memory),
     )
-    val_loader = DataLoader(
-        val_data,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        worker_init_fn=_worker_init_fn,
-    )
-    test_loader = DataLoader(
-        test_data,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        worker_init_fn=_worker_init_fn,
-    )
-
-    return train_loader, val_loader, test_loader
 
 
 def _load_presplit_dataset(
@@ -363,10 +319,8 @@ def _load_presplit_dataset(
         test_data = Subset(test_data, rng.choice(len(test_data), size=test_subset_size, replace=False).tolist())
 
     train_size = int(0.9 * len(train_full))
-    val_size = len(train_full) - train_size
-    train_data, val_data = random_split(
-        train_full, [train_size, val_size], generator=torch.Generator().manual_seed(random_state)
-    )
+    train_ids, val_ids = _split_indices(len(train_full), train_size, random_state)
+    train_data, val_data = Subset(train_full, train_ids), Subset(train_full, val_ids)
 
     logger.info("Pre-split dataset: train=%d, val=%d, test=%d", len(train_data), len(val_data), len(test_data))
     return train_data, val_data, test_data
@@ -402,3 +356,137 @@ def _load_and_split_dataset(
 
     logger.info("Random-split dataset: train=%d, val=%d, test=%d", len(train_data), len(val_data), len(test_data))
     return train_data, val_data, test_data
+
+
+@dataclass
+class _Images(Dataset[Batch]):
+    root: Path
+    ids: IDs
+    labels: dict[str, int]
+    transform: transforms.Compose
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, index: int) -> Batch:
+        key = self.ids[index]
+        with Image.open(self.root / key) as image:
+            return self.transform(image), torch.tensor(self.labels[key.split("/")[1]])
+
+
+@dataclass
+class ScenarioData:
+    """Create independent loaders for selected partitions, epochs and noise scenarios."""
+
+    manifest: DataManifest
+    panel_id: str
+    cfg: EarlySelectionConfig
+    roots: dict[str, Path]
+    fields: dict[tuple[str, int], Path]
+    train_hashes: dict[str, str]
+    test_hashes: dict[str, str]
+    transform: transforms.Compose
+
+    def train_data_id(self, scenario: str) -> str:
+        return self.train_hashes[scenario]
+
+    def test_set_id(self, scenario: str) -> str:
+        return self.test_hashes[scenario]
+
+    def _loader(self, scenario: str, ids: IDs, seed: int) -> DataLoader:
+        return _make_loader(
+            _Images(self.roots[scenario], ids, self.manifest.class_to_idx, self.transform),
+            batch_size=self.cfg.experiment.training.batch_size,
+            num_workers=self.cfg.machine.workers,
+            pin_memory=self.cfg.machine.pin_memory,
+            seed=seed,
+        )
+
+    def _order(self, seed: int, epoch: int) -> IDs:
+        ids = self.manifest.train_ids
+        permutation = torch.randperm(len(ids), generator=torch.Generator().manual_seed(seed_for(seed, epoch))).tolist()
+        return tuple(ids[i] for i in permutation)
+
+    def first_batches(self, scenario: str, seed: int, epoch: int) -> tuple[IDs, ...]:
+        order = self._order(seed, epoch)
+        size = self.cfg.experiment.training.batch_size
+        return tuple(order[i : i + size] for i in range(0, min(2 * size, len(order)), size))
+
+    def train(self, scenario: str, seed: int, epoch: int) -> DataLoader:
+        return self._loader(scenario, self._order(seed, epoch), seed_for("train", seed, epoch))
+
+    def validation(self, scenario: str) -> DataLoader:
+        return self._loader(scenario, self.manifest.val_ids, seed_for("validation"))
+
+    def test(self, scenario: str) -> DataLoader:
+        return self._loader(scenario, self.manifest.test_ids, seed_for("test"))
+
+    def _panel_batch(self, root: Path, ids: IDs) -> Batch:
+        images = _Images(root, ids, self.manifest.class_to_idx, self.transform)
+        x, y = zip(*(images[i] for i in range(len(images))))
+        return torch.stack(x), torch.stack(y)
+
+    def _copies(self, ids: IDs) -> Copies:
+        for (scenario, replica), path in self.fields.items():
+            yield scenario, replica, self._panel_batch(path, ids)[0]
+
+    def panel(self) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, Copies]]:
+        size = self.cfg.experiment.diagnostics.panel.batch_size
+        ids = self.manifest.panel_ids
+        for i in range(0, len(ids), size):
+            batch = ids[i : i + size]
+            yield i // size + 1, *self._panel_batch(self.roots["no_noise"], batch), self._copies(batch)
+
+
+def prepare_data(cfg: EarlySelectionConfig, output: Path, prepare_missing: bool = False) -> ScenarioData:
+    """Verify all image variants, publish their manifest and bind lazy loaders."""
+    exp = cfg.experiment
+    (dataset,) = exp.matrix.datasets
+    recipe = cfg.components.datasets[dataset]
+    size = recipe.image_size
+    raw = Path(cfg.machine.raw_root)
+    cached = Path(cfg.machine.source_root)
+    paths = {q: cached / recipe.directory_template.format(scenario_name=q) for q in exp.scenarios}
+    handler = DATASET_REGISTRY[dataset]
+    handler.check_recipe(recipe)
+    if prepare_missing and not raw.exists() and not paths["no_noise"].exists() and not cfg.machine.trusted_manifest:
+        raw.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(raw.with_suffix(".prepare.lock")):
+            handler.prepare(raw, recipe)
+    reference = raw if raw.is_dir() else paths["no_noise"]
+    ids, labels = cache.index(reference, recipe)
+    handler.validate(ids, labels, recipe)
+    train, val, panel, test = handler.split(ids, recipe, exp.seeds.split, exp.seeds.panel)
+    if (
+        tuple(map(len, (train, val, panel, test)))
+        != (recipe.train_size, recipe.val_size, recipe.panel_size, recipe.test_size)
+        or test != ids[-recipe.test_size :]
+        or set(train + val + panel) != set(ids[: -recipe.test_size])
+    ):
+        raise ValueError(f"{dataset}: overlapping or incomplete partitions")
+    transforms_by_scenario = {}
+    for name, scenario in exp.scenarios.items():
+        noise: list[NoiseTransform] = []
+        if isinstance(scenario, Gaussian):
+            noise.append(NOISE_REGISTRY["GaussianNoiseAdder"](std=scenario.std))
+        elif isinstance(scenario, SaltPepper):
+            noise.append(NOISE_REGISTRY["SaltAndPepperNoiseAdder"](amount=scenario.amount))
+        transforms_by_scenario[name] = _png_transform(size, noise)
+    manifest, panel_id, roots, fields, train_hashes, test_hashes = cache.prepare(
+        cfg, output, prepare_missing, ids, labels, (train, val, panel, test), paths, transforms_by_scenario
+    )
+    norm = recipe.normalization
+    return ScenarioData(
+        manifest, panel_id, cfg, roots, fields, train_hashes, test_hashes, _normalize(norm.mean, norm.std)
+    )
+
+
+DataSources = ScenarioData | dict[str, ScenarioData]
+
+
+def data_for(sources: DataSources, dataset: str) -> ScenarioData:
+    """Route each fit and its test checkpoints to the same checked partitions."""
+    data = sources[dataset] if isinstance(sources, dict) else sources
+    if getattr(data.manifest, "dataset", dataset) != dataset:
+        raise ValueError(f"Incorrect data supplied for {dataset}")
+    return data

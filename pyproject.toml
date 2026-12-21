@@ -10,6 +10,8 @@ dependencies = [
     "mlflow",
     "optuna",
     "pandas",
+    "pyarrow",
+    "filelock",
     "scipy",
     "scikit-learn",
     "tabulate",
@@ -26,6 +28,11 @@ dependencies = [
 repository = "https://github.com/irinszn/DL_Optimizers_Experiments.git"
 
 [dependency-groups]
+analysis = [
+    "kaleido>=1.4.0",
+    "plotly>=7.1.0",
+    "seaborn>=0.13.2",
+]
 dev = [
     "black==23.11.0",
     "mypy==1.14.1",

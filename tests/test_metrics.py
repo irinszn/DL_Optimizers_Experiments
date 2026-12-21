@@ -164,3 +164,61 @@ class TestGenerateSummaryTable:
         with caplog.at_level(logging.WARNING):
             generate_summary_table([])
         assert "no data" in caplog.text.lower()
+
+
+def test_recompute_cosine_from_raw_probes(tmp_path):
+    from src.experiment.metrics import _seed_rows
+    from src.experiment.store import write_table
+
+    row = dict(
+        epoch=0, scope="all", batch_id=0, probe_noise_id="q", cosine=-1.0, dot=3.0, clean_norm=2.0, noisy_norm=3.0
+    )
+    write_table(
+        tmp_path / "probes.parquet",
+        [
+            row,
+            dict(row, clean_norm=0.0),
+            dict(row, dot=None, reason="nonfinite"),
+            dict(row, clean_norm=1.0e-14, dot=3.0e-14, cosine=None, reason="small_norm"),
+        ],
+    )
+    assert list(_seed_rows(tmp_path))[0][1:] == (0.5, None, 1)
+    assert list(_seed_rows(tmp_path, epsilon=0))[0][1:] == pytest.approx((0.75, None, 2))
+
+
+def test_step_geometry_and_small_norms():
+    from src.experiment.metrics import step_metrics
+
+    w = np.array([3.0, 4.0])
+    g = np.array([0.0, 2.0])
+    d = np.array([0.0, -1.0])
+    gram = np.array([w @ w, g @ g, d @ d, g @ d, w @ d, g @ w])
+    stats = step_metrics(np.stack([gram, np.zeros_like(gram)]), 2, 1e-12)
+    assert stats["W"][0] == 5
+    assert stats["U"][0] == 1
+    assert stats["G"][0] == 2
+    assert stats["descent_cosine"][0] == 1
+    assert stats["relative_step"][0] == 0.2
+    assert stats["W_after"][0] == pytest.approx(np.linalg.norm(w + d))
+    assert stats["rotation_cosine"][0] == pytest.approx(w @ (w + d) / np.linalg.norm(w + d) / 5)
+    assert stats["radial_update"][0] == -0.8
+    for name in ("relative_step", "descent_cosine", "rotation_cosine", "radial_update"):
+        assert np.isnan(stats[name][1])
+
+
+def test_replica_cross_product_changes_dispersion(tmp_path):
+    from src.experiment.metrics import _replica_statistics
+    from src.experiment.store import write_table
+
+    write_table(tmp_path / "tensors.parquet", [dict(tensor_id=0, group="all", name="w", layer="conv", block="body")])
+    write_table(
+        tmp_path / "panel_grams.parquet",
+        [
+            dict(epoch=e, batch_id=1, tensor_id=0, probe_noise_id="q", g11=1.0, g22=1.0, g12=dot)
+            for e, dot in enumerate([1.0, -1.0])
+        ],
+    )
+    stats = {(k[0], k[2]): v for k, v, _, _ in _replica_statistics(tmp_path, 1e-12) if k[1] == "global"}
+    assert stats[0, "replica_distance"] == stats[0, "noise_variance_trace"] == 0.0
+    assert stats[1, "replica_distance"] == stats[1, "noise_variance_trace"] == 2.0
+    assert stats[1, "replica_cosine"] == -1.0

@@ -1,8 +1,10 @@
 # Comparison of Optimizers under Noisy Data Conditions
 
-An experimental study comparing the **accuracy and robustness** of three optimization algorithms — **SGD**, **Adam**, and **LAMB** — under noisy data conditions. The goal is to determine which optimization strategy better maintains CNN accuracy when trained on data with different types and levels of distortion.
+This project compares the **accuracy and robustness** of five optimizers under input noise — **SGD with Nesterov momentum**, **AdamW**, **LAMB**, **Lion** and **Muon + AdamW**. How early can validation results tell us which optimizer and hyperparameters will work best after training?
 
-Experiments are conducted on the [Animals-10](https://www.kaggle.com/datasets/alessiocorrado99/animals10) and [CIFAR-10](https://www.cs.toronto.edu/~kriz/cifar.html) datasets with artificially introduced **Gaussian** and **Salt & Pepper** noise at varying intensities. Models are evaluated using **Accuracy**, **Precision**, **Recall**, **F1-score**, and **convergence time**.
+One experiment trains the models, selects settings using validation data and tests the selected checkpoints under clean, **Gaussian** and **Salt & Pepper** conditions. The [example configuration](configs/example_config.yaml) runs SimpleCNN on [CIFAR-10](https://www.cs.toronto.edu/~kriz/cifar.html) for 30 epochs. The same pipeline supports ResNet-18, CIFAR-100, SVHN and GTSRB.
+
+[Supported optimizers](#supported-optimizers) · [Run locally or on a GPU server](#running) · [View results in MLflow](#viewing-results)
 
 ---
 
@@ -12,34 +14,41 @@ Experiments are conducted on the [Animals-10](https://www.kaggle.com/datasets/al
 DL_Optimizers_Experiments/
 │
 ├── configs/
-│   └── example_config.yaml       # Annotated config template
-│
-├── experiment_notebooks/
-│   └── example.ipynb             # End-to-end run in Google Colab
+│   └── example_config.yaml       # Experiment settings and component definitions
 │
 ├── src/
 │   ├── config.py                 # Pydantic config schema and loader
+│   ├── components.py             # Dataset, model and optimizer definitions
+│   ├── registry.py               # Model, optimizer and noise registries
 │   ├── types.py                  # Type aliases (registries, factories)
 │   ├── utils.py                  # Reproducibility utilities, scenario parsing
 │   ├── data/
+│   │   ├── datasets.py           # Dataset sources and partitions
+│   │   ├── cache.py              # Prepared images and integrity checks
 │   │   ├── noises.py             # GaussianNoiseAdder, SaltAndPepperNoiseAdder
 │   │   └── processing.py         # Dataset generation and DataLoaders
 │   ├── models/
-│   │   └── simple_cnn.py         # SimpleCNN architecture
+│   │   ├── simple_cnn.py         # SimpleCNN architecture
+│   │   └── resnet18.py           # ResNet-18 for small images
 │   ├── experiment/
-│   │   ├── runner.py             # ExperimentRunner — grid of optimizer × scenario runs
+│   │   ├── runner.py             # Experiment orchestration
+│   │   ├── plan.py               # Hyperparameter grids and training plans
+│   │   ├── selection.py          # Validation rankings and shortlists
+│   │   ├── store.py              # Measurements, checkpoints and recovery
+│   │   ├── tracking.py           # MLflow queue and retries
 │   │   ├── robustness.py         # Cross-scenario robustness evaluation
 │   │   ├── metrics.py            # Aggregation and summary tables
 │   │   ├── mlflow_logger.py      # MLflow logging utilities
-│   │   └── model_saver.py        # Model saving (best/all modes)
+│   │   └── journal.py            # Training logs
 │   └── training/
+│       ├── optimizers.py         # Optimizer construction and parameter groups
+│       ├── diagnostics.py        # Training steps and gradient measurements
 │       ├── train.py              # Single epoch training loop
 │       ├── evaluate.py           # Evaluation loop (Accuracy, Precision, Recall, F1)
 │       ├── single_run.py         # Full training loop for one seed
-│       ├── early_stopping.py     # Best-model tracking + patience-based stopping
-│       ├── scheduler.py          # LR scheduler builder (constant, cosine, linear)
-│       └── tuner.py              # Optuna hyperparameter tuner
+│       └── tuner.py              # Reproducible hyperparameter sampling
 │
+├── scripts/analysis/             # Offline analysis of saved measurements
 ├── tests/
 ├── run.py                        # Entry point
 └── pyproject.toml
@@ -51,264 +60,211 @@ DL_Optimizers_Experiments/
 
 ### Data Preparation
 
-Noisy datasets are generated **once in advance** and saved to disk as **PNG** (lossless, to preserve exact noise levels). For each noise scenario, every image from the clean dataset is transformed (resized to `image_size × image_size`, noise applied in [0, 1] range, then saved) and stored as a separate folder. Generation is **idempotent** — existing folders are skipped. This ensures all optimizers and all runs train on exactly the same images.
+The runner prepares missing data before training and saves noisy images as **PNG** files. All optimizers use the same images and data splits. The example uses seven conditions — clean images, Gaussian noise with standard deviations of 0.04, 0.08 and 0.10, and Salt & Pepper noise affecting 1%, 3% and 7% of pixels.
 
-**Data splitting** depends on the dataset:
+| Dataset | Training | Validation | Diagnostic panel | Test |
+|---|---:|---:|---:|---:|
+| CIFAR-10 | 45,000 | 4,744 | 256 | 10,000 |
+| CIFAR-100 | 45,000 | 4,744 | 256 | 10,000 |
+| SVHN | 65,931 | 7,070 | 256 | 26,032 |
+| GTSRB | 34,019 | 3,900 | 1,290 | 12,630 |
 
-- **Animals-10** (no official split): the full dataset is split into **train / val / test** (80/20, then train+val 85/15) with a fixed seed (`SPLIT_RANDOM_STATE = 42`)
-- **CIFAR-10** (official split): the official **10,000 test images** are used as-is, and the 50,000 training images are split into **train / val** (45,000 / 5,000) — results are directly comparable with the literature
-
-The split structure is auto-detected: if the preprocessed scenario folder contains `train/` and `test/` subdirectories, the official split is used; otherwise, a random split is applied.
-
-The study evaluates optimizers in **two complementary scenarios**:
-
-### Scenario 1 — Training on Noise (`--mode experiments`)
-
-Each optimizer is trained **separately on each noise level** and tested on the **same noise level**. This measures how well an optimizer can learn from distorted data.
-
-The full grid `optimizers × noise_scenarios` is evaluated. For example, SGD is trained on `gaussian_0.05` and tested on `gaussian_0.05`, then trained on `salt_pepper_0.03` and tested on `salt_pepper_0.03`, and so on. Each combination is run **3 times with different random seeds** to ensure statistical reliability.
-
-### Scenario 2 — Robustness Evaluation (`--mode robustness`)
-
-Each optimizer's best model, trained on **clean data** (`no_noise`), is evaluated on **all noise scenarios** without retraining. This measures how robust the learned representations are to unseen noise.
-
-The result is a cross-scenario accuracy matrix: one row per noise level, one column per optimizer.
-
-### Statistical Reliability
-
-- Each `(optimizer, scenario)` combination is trained `num_runs` times (default: 3) with different random seeds
-- The same set of seeds is shared across all combinations — every optimizer trains on the same seed sequence for fair comparison
-- Metrics are aggregated: **mean**, **std**, and **95% confidence interval** (Student's t-distribution, appropriate for small `num_runs`)
-- Convergence time (wall-clock seconds to reach `target_loss` on **training loss**) is tracked separately for runs that converge
+The diagnostic panel measures how noise changes predictions and gradients. Only validation examples contribute to selection scores. The test set is reserved for the final evaluation.
 
 ### Hyperparameter Selection
 
-Each optimizer has its own `lr`, `weight_decay`, and other parameters specified in the config. Two modes are available:
+The runner samples one grid per optimizer and reuses it across datasets, models, noise conditions and epoch budgets. Each run uses a constant learning rate per parameter group and trains for the full epoch budget. The saved validation curve lets us evaluate earlier decisions without retraining for each cutoff.
 
-**Manual** (`use_tuner: false`): parameters from the `params` section of each optimizer are used directly. Note: parameters not explicitly set in `params` (e.g. `betas`, `weight_decay` for Adam) will use library defaults.
+For the 30-epoch example, the cutoffs are epochs **2, 3, 6, 9, 15 and 30**. The score at each cutoff is the highest validation accuracy reached by that epoch. Ties go to the earliest epoch.
 
-**Automatic** (`use_tuner: true`): Optuna searches for optimal parameters per optimizer:
+A single `run.py` command executes all four stages in order.
 
-- **Per-scenario tuning** — Optuna runs independently on selected `tune_scenarios` (e.g. `no_noise`, `gaussian_0.05`, `salt_pepper_0.03`)
-- **Nearest neighbor** — scenarios not in `tune_scenarios` receive parameters from the nearest tuned scenario of the same noise type (matched by noise level)
-- **Fixed params** — parameters in `params` but not in `search_space` (e.g. `nesterov: true`) are not tuned, they pass through as constants
-- **Reproducibility** — every Optuna trial starts with `set_random_seed(42)`, so the winning trial is determined by hyperparameters, not by a lucky initialization
-- All found hyperparameters are logged to console, `experiment.log`, and MLflow
+| Stage | What happens |
+|---|---|
+| `screen` | Rank settings by validation accuracy for each dataset, model, optimizer, noise level and epoch budget. |
+| `recheck` | Repeat shortlisted settings with fresh seeds and select using mean validation accuracy. |
+| `confirm` | Retrain selected settings with independent seeds and save the best validation checkpoints. |
+| `evaluate` | Test those checkpoints across all noise conditions. |
 
-### LR Scheduler
+Five optimizers × five settings × seven training conditions give **175 screening runs**. With `top_k: 5`, every eligible setting advances to rechecking. Three fresh seeds per setting give up to **525 recheck runs**.
 
-A **single scheduler** config applies uniformly to all optimizers (fair comparison):
+### Robustness Evaluation
 
-| Name       | Behavior                                              |
-|------------|-------------------------------------------------------|
-| `constant` | LR stays the same throughout training (default)       |
-| `cosine`   | CosineAnnealingLR, decays to `lr × min_lr_ratio`     |
-| `linear`   | LinearLR, decays to `lr × min_lr_ratio`               |
+The experiment compares settings selected on clean data (`clean`) with settings selected separately for each training condition (`per_scenario`). For example, a model trained on Gaussian noise can use either the settings selected on clean images or those selected at that Gaussian noise level.
 
-Scheduler operates at **epoch level**. Optional **warmup** is available via `warmup_ratio`: the first `max(1, total_epochs × warmup_ratio)` epochs use LinearLR warmup from `lr × 1e-3` to `lr`, then the main schedule takes over (`SequentialLR`). Default `warmup_ratio: 0.0` disables warmup.
+Each selected checkpoint is tested under all seven conditions. The **7 × 7 matrix** uses training conditions as rows and test conditions as columns. Its diagonal shows performance when training and test noise match.
 
-### Early Stopping
+### Statistical Reliability
 
-Monitors a configurable validation metric (`accuracy`, `f1_score`, `precision`, `recall`). If the metric does not improve for `early_stopping_patience` epochs, training stops early. The best model checkpoint is always tracked regardless of patience setting (`patience: 0` disables stopping but still records the best epoch).
+The example uses three independent confirmation seeds. Optimizers share the same seeds within each stage. Each test records accuracy, macro-precision, macro-recall and macro-F1. The report summarizes accuracy and macro-F1 across repeats and shows how closely early rankings agree with the full training budget.
 
 ---
 
 ## Supported Optimizers
 
-| Optimizer | Source |
-|-----------|--------|
-| SGD       | `torch.optim` |
-| Adam      | `torch.optim` |
-| LAMB      | `torch-optimizer` |
+| Optimizer | YAML key | Implementation |
+|---|---|---|
+| SGD with Nesterov momentum | `sgd_nesterov` | `torch.optim.SGD` with `nesterov=True` |
+| AdamW | `adamw` | `torch.optim.AdamW` |
+| LAMB | `lamb` | `torch_optimizer.Lamb` |
+| Lion | `lion` | [Lion update](src/training/optimizers.py) |
+| Muon + AdamW | `muon_adamw` | [Muon](src/training/optimizers.py) updates hidden convolution weights. AdamW updates the remaining parameters. |
 
-To add an optimizer, register it in `OPTIMIZER_REGISTRY` in `run.py`, add a `_suggest_*_params` method to `HyperparameterTuner`, and configure it in the YAML config.
+The [registry](src/registry.py) maps the YAML keys to implementations. Each optimizer has its own fixed parameters and sampling ranges in `components.optimizers`.
 
 ---
 
 ## Installation
 
-The project uses [uv](https://github.com/astral-sh/uv) for dependency management.
+The project uses [uv](https://github.com/astral-sh/uv) and Python 3.11 or later. Run the following commands on the machine that will train the models. Once the feature branch has been merged into `main`, omit `-b feat/early-selection-pilot`.
 
 ```bash
-git clone https://github.com/irinszn/DL_Optimizers_Experiments.git
+git clone -b feat/early-selection-pilot https://github.com/irinszn/DL_Optimizers_Experiments.git
 cd DL_Optimizers_Experiments
-uv sync
+uv sync --locked
 ```
 
 ---
 
 ## Configuration
 
-Copy `configs/example_config.yaml` and fill in your paths:
+[configs/example_config.yaml](configs/example_config.yaml) contains the experiment settings and all component definitions. The main settings in the example are shown below.
 
 ```yaml
-mlflow:
-  experiment_name: "{model_name}_{dataset_name}"
-
+experiment_name: example_early_selection
 data:
-  dataset_name: "Animals10"             # or "CIFAR10"
-  clean_data_path: "path/to/raw/data"
-  preprocessed_root_path: "path/to/preprocessed/data"
-  scenario_folder_template: "Animals10_{scenario_name}"
-  num_classes: 10
-  image_size: 128           # 128 for Animals-10, 32 for CIFAR-10
-  num_workers: 2
-  pin_memory: false         # set to true on GPU
-  debug_subset_size: 100    # use a small subset for quick test runs (remove for full run)
-
-model:
-  name: "SimpleCNN"
-  params:
-    num_classes: 10
-
+  datasets: [cifar10]
+  root: datasets
+models:
+  - name: simplecnn
+    epochs: 30
 training:
-  epochs: 12
-  batch_size: 64
-  target_loss: 0.4
-  criterion: "CrossEntropyLoss"
-  num_runs: 3             # runs per experiment for averaging
-  save_model_mode: "best" # best | all | none
-  early_stopping_patience: 3
-  early_stopping_metric: "accuracy"
-  scheduler:
-    name: "constant"      # constant | cosine | linear
-    warmup_ratio: 0.0
-    min_lr_ratio: 0.1
-  use_tuner: false
-  tuner:
-    n_trials: 50
-    tune_scenarios:
-      - "no_noise"
-
-robustness:
-  trained_on_scenario: "no_noise"
-
-grid_search:
-  optimizers:
-    - name: "SGD"
-      params:
-        lr: 0.01
-        momentum: 0.9
-        nesterov: true
-        weight_decay: 0.0001
-      search_space:       # ranges for Optuna (used when use_tuner: true)
-        lr_log10: [-4, 0]
-        momentum: [0.5, 0.99]
-        wd_log10: [-6, -3.3]
-    - name: "Adam"
-      params:
-        lr: 0.001
-      search_space:
-        lr_log10: [-5, -2]
-        beta1: [0.8, 0.99]
-        beta2: [0.9, 0.999]
-        wd_log10: [-6, -3]
-
-  noise_scenarios:
-    no_noise: []
-    gaussian_0.05:
-      - name: "GaussianNoiseAdder"
-        params:
-          mean: 0.0
-          std: 0.05
-    salt_pepper_0.03:
-      - name: "SaltAndPepperNoiseAdder"
-        params:
-          amount: 0.03
+  batch_size: 128
+  scheduler: constant
+  num_runs: 3
+optimizers: [sgd_nesterov, adamw, lamb, lion, muon_adamw]
+search:
+  n_trials: 5
+  top_k: 5
+  recheck_runs: 3
+selection:
+  early_percent: [5, 10, 20, 30, 50]
+  parameter_source: [clean, per_scenario]
+noise:
+  clean: true
+  gaussian: [0.04, 0.08, 0.10]
+  salt_pepper: [0.01, 0.03, 0.07]
 ```
 
-Config is validated at startup via Pydantic — missing or mistyped fields (including missing `lr` in optimizer params) produce a clear error immediately.
+To customize the experiment, copy the complete file, including its `components` section. Set a new `experiment_name` for a fresh series. The runner validates the configuration at startup.
 
 ---
 
 ## Running
 
-### Locally / on a server
+### Locally or on a GPU server
+
+Use the same configuration and entry point on both machines. Run the commands from the repository root after [installation](#installation).
+
+**Check the device and run a short smoke test.**
 
 ```bash
-# Animals-10
-uv run python run.py --config configs/local_config.yaml --mode all
-
-# CIFAR-10 (auto-downloads the dataset on first run)
-uv run python run.py --config configs/cifar10_config.yaml --mode all
-
-# Individual stages
-uv run python run.py --config configs/your_config.yaml --mode generate      # Generate noisy datasets (idempotent, skips existing)
-uv run python run.py --config configs/your_config.yaml --mode experiments   # Scenario 1: train on each noise level, test on same noise
-uv run python run.py --config configs/your_config.yaml --mode robustness    # Scenario 2: evaluate clean-trained models on all noise levels
+uv run python -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+uv run python run.py --config configs/example_config.yaml --mode smoke
 ```
 
-CIFAR-10 is downloaded automatically via torchvision on first run. If SSL certificate errors occur, fix with:
+The runner selects CUDA automatically when available. Muon requires bfloat16 support on CUDA. If you expected a GPU and see `CPU`, check the server allocation and `nvidia-smi` before starting the pilot.
+
+With the example configuration, the smoke check profiles all five optimizers on synthetic images and runs the four stages with AdamW for two epochs. It writes to `results/example_early_selection/synthetic/`. No configuration changes or cleanup are needed.
+
+**Start the full CIFAR-10 pilot** when ready. The runner downloads missing data and records metrics locally by default. If you previously configured a remote MLflow server, run `unset MLFLOW_TRACKING_URI` first to use local storage.
+
+To run in the current terminal, use the following command.
+
 ```bash
-export SSL_CERT_FILE=$(python -c "import certifi; print(certifi.where())")
+uv run python run.py --config configs/example_config.yaml
 ```
 
-### Google Colab
+For a background run over SSH, use this command instead. Start only one training process per series.
 
-Open `experiment_notebooks/example.ipynb`. The notebook covers:
+```bash
+nohup uv run python -u run.py --config configs/example_config.yaml >> pilot.log 2>&1 &
+tail -f pilot.log
+```
 
-1. Clone the repo and install dependencies
-2. Connect Google Drive and MLflow
-3. Download Animals-10 from Kaggle (or use CIFAR-10 config for automatic download)
-4. Generate noisy datasets (writes to local SSD first, then copies to Drive)
-5. (Optional) Run Optuna hyperparameter tuning
-6. Run experiments and robustness evaluation
+Press Ctrl+C to stop following the log. Training continues in the background after SSH disconnects. To [view MLflow](#viewing-results) during training, open a second terminal.
+
+**Resume after interruption** by repeating the `nohup` command from the same directory once the previous process has stopped. Compatible completed runs are reused. An interrupted training run restarts from its first epoch. For a fresh series, change `experiment_name` in a copy of the example and use that name in the paths below.
+
+**Build the report** after evaluation. The runner prints the analysis command for the completed plan in the terminal or at the end of `pilot.log`. If the series contains one plan, you can also use its directory.
+
+```bash
+uv run python -m scripts.analysis --results results/example_early_selection
+```
+
+The report uses saved measurements and can run on CPU without starting MLflow.
 
 ---
 
 ## Experiment Tracking
 
-All runs are logged to **MLflow** with a nested structure:
+**MLflow** groups all training runs under one parent per experiment. The parent records stage progress. Each child records the optimizer settings, seed and metrics such as `train_loss`, `val_accuracy_pct` and `best_epoch`.
 
+```text
+example_early_selection
+├── sgd_nesterov_no_noise_run_1 (screen, config 1)
+├── adamw_no_noise_run_1 (screen, config 1)
+└── ...
 ```
-SGD_no_noise (parent)
-├── SGD_no_noise_run_1 (child, seed 1)
-├── SGD_no_noise_run_2 (child, seed 2)
-└── SGD_no_noise_run_3 (child, seed 3)
-```
 
-**Parent run**: aggregated test metrics (mean, std, CI 95%), convergence stats, tuned hyperparameters, best model artifact.
-
-**Child runs**: per-epoch `val_accuracy`, `val_f1_score`, `epoch_loss`, `convergence_time`, `best_epoch`, test metrics.
+The same names appear in `experiment.log`. For example, `adamw_no_noise_run_2 (recheck, config 3)` is the second recheck of the third AdamW setting on clean images.
 
 ### Viewing results
 
-Experiments are stored locally in `mlflow.db` (SQLite) and `mlruns/` (artifacts). To browse results in the web UI:
+Once the local database appears, start the MLflow UI from the project root on the training machine. Training records metrics even while the UI is closed.
 
 ```bash
-uv run mlflow ui --backend-store-uri sqlite:///mlflow.db
+uv run mlflow ui --host 127.0.0.1 --port 5056 --backend-store-uri sqlite:///results/example_early_selection/mlflow.db
 ```
 
-Then open http://127.0.0.1:5000 in a browser. If running on a remote server:
+For smoke results, use `sqlite:///results/example_early_selection/synthetic/mlflow.db` instead.
+
+**On your Mac or other local machine**, replace `username@server_ip` with your SSH login and host. Skip this step if MLflow is running locally.
 
 ```bash
-uv run mlflow ui --backend-store-uri sqlite:///mlflow.db --host 0.0.0.0 --port 5000
+ssh -N -L 5056:127.0.0.1:5056 username@server_ip
 ```
 
-To extract results programmatically (e.g. for plotting):
+Keep both terminals open and visit [MLflow](http://127.0.0.1:5056). Select `example_early_selection` and expand the parent run to inspect individual training curves.
+
+To read the same runs programmatically on the training machine, use the local database path.
 
 ```python
 import mlflow
 
-mlflow.set_tracking_uri("sqlite:///mlflow.db")
-runs = mlflow.search_runs(experiment_names=["SimpleCNN_CIFAR10_tuned"])
+mlflow.set_tracking_uri("sqlite:///results/example_early_selection/mlflow.db")
+runs = mlflow.search_runs(experiment_names=["example_early_selection"])
 ```
 
 ### Output files
 
-| File | Contents |
+Early selection writes to `results/<experiment_name>/`. Keep the entire directory for recovery.
+
+| Path | Contents |
 |------|----------|
-| `mlflow.db` + `mlruns/` | Full experiment data: all metrics, parameters, models |
-| `experiment_summary.csv` | Aggregated results: mean/std/CI95 per optimizer × scenario |
-| `comparative_robustness_evaluation.csv` | Cross-scenario robustness matrix |
-| `experiment.log` | Text log of the run |
+| `experiment.log`, `logs/` | Progress across runs and detailed logs for each invocation |
+| `mlflow.db`, `tracking.sqlite` | Local MLflow history and the queue for retrying pending events |
+| `candidates/`, `plans/`, `data/` | Sampled settings, resolved configuration, seeds and data references |
+| `fits/`, `tests/` | Training and test measurements in Parquet, with separate `.pt` checkpoints for confirmation runs |
+| `exports/` | Tables and plots generated by offline analysis |
+
+Start with `leaderboard.csv` for test scores, `matrix_summary.csv` for robustness across noise conditions and `rank_curves.svg` for early ranking agreement. These files are in the export directory printed by the analysis command.
 
 ---
 
 ## Reproducibility
 
-- Train/val/test split is fixed via `SPLIT_RANDOM_STATE = 42` — identical across all optimizer runs (CIFAR-10 uses the official test set; Animals-10 uses a random split)
-- Each of the `num_runs` runs uses a different randomly generated seed, logged to MLflow
-- The same seed sequence is reused for every `(optimizer, scenario)` combination
-- `torch.backends.cudnn.deterministic = True` is set when CUDA is available
-- Optuna trials use a fixed `TUNER_SEED = 42` for model initialization
+- The split seed is fixed at 42. Every optimizer sees the same partitions.
+- Screening, rechecking and confirmation use separate seed sequences. The resolved plan records the actual seeds, settings, device and software versions.
+- The runner saves each optimizer's sampled grid in `candidates/` and verifies it on resume.
+- If MLflow is temporarily unavailable, pending events remain in `tracking.sqlite`. Repeat the experiment command with the same tracking destination to retry delivery.

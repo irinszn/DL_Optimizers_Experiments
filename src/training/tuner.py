@@ -1,4 +1,6 @@
 import logging
+from dataclasses import asdict, dataclass
+from importlib.metadata import version
 from typing import Any
 
 import optuna
@@ -6,13 +8,13 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from src.config import SchedulerConfig
+from src.config import EarlySelectionConfig, SchedulerConfig, automatic_device
 from src.training.early_stopping import EarlyStopping
-from src.training.evaluate import evaluate_model
-from src.training.scheduler import build_scheduler
+from src.training.evaluate import NonfiniteEvaluation, evaluate_model
+from src.training.single_run import run_epochs
 from src.training.train import train_one_epoch
-from src.types import ModelFactory, OptimizerFactory
-from src.utils import set_random_seed
+from src.types import Candidate, ModelFactory, OptimizerFactory, Triple
+from src.utils import canonical, digest, set_random_seed
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +66,7 @@ class HyperparameterTuner:
         self.early_stopping_patience = early_stopping_patience
         self.fixed_params = fixed_params or {}
         self.scheduler_config = scheduler_config or SchedulerConfig()
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device(automatic_device())
 
         self._suggestion_methods: dict[str, Any] = {
             "SGD": self._suggest_sgd_params,
@@ -128,21 +130,17 @@ class HyperparameterTuner:
         model = self.model_class(**self.model_params).to(self.device)
         params = self._suggestion_methods[self.optimizer_name](trial)
         optimizer = self.optimizer_factory(model.parameters(), **params)
-        scheduler = build_scheduler(
-            optimizer=optimizer,
-            scheduler_config=self.scheduler_config,
-            total_epochs=self.epochs_per_trial,
-            base_lr=params["lr"],
-        )
-        early_stopping = EarlyStopping(patience=self.early_stopping_patience)
-
-        for epoch in range(self.epochs_per_trial):
-            train_one_epoch(model, optimizer, self.criterion, self.train_loader, self.device)
-            val_metrics = evaluate_model(model, self.val_loader, self.device)
-            if scheduler is not None:
-                scheduler.step()
-            if early_stopping.step(val_metrics, model, epoch):
-                break
+        early_stopping = EarlyStopping(patience=self.early_stopping_patience, snapshot="none")
+        for _, _, metrics in run_epochs(
+            model,
+            optimizer,
+            self.epochs_per_trial,
+            self.scheduler_config,
+            early_stopping,
+            lambda _: train_one_epoch(model, optimizer, self.criterion, self.train_loader, self.device),
+            lambda: evaluate_model(model, self.val_loader, self.device),
+        ):
+            logger.debug("Trial %d validation accuracy: %s", trial.number, metrics["accuracy"])
 
         return early_stopping.best_val_accuracy
 
@@ -153,7 +151,9 @@ class HyperparameterTuner:
     def tune(self, n_trials: int = 50, timeout: int | None = None) -> dict[str, Any]:
         """Runs hyperparameter search and returns the best optimizer params."""
         study = optuna.create_study(direction="maximize")
-        study.optimize(self.objective, n_trials=n_trials, timeout=timeout)
+        study.optimize(self.objective, n_trials=n_trials, timeout=timeout, catch=(NonfiniteEvaluation,))
+        if not study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)):
+            raise ValueError(f"No successful validation trials for {self.optimizer_name}")
 
         best_params = self.get_best_params(study)
         logger.info(
@@ -164,3 +164,108 @@ class HyperparameterTuner:
         )
 
         return best_params
+
+
+VERSIONS = {
+    "torch.optim.SGD": version("torch"),
+    "torch.optim.AdamW": version("torch"),
+    "torch_optimizer.Lamb": version("torch-optimizer"),
+    "lion_google_reference": "lion-v1-arxiv-2302.06675",
+    "single_device_muon_conv_plus_torch_adamw": f"Muon-64560829-bfloat16+AdamW-{version('torch')}",
+}
+
+
+SEED_RULE = "optimizer-v1"
+
+
+@dataclass(frozen=True)
+class OptimizerDraw:
+    """One row in the persisted grid, independent of any training context."""
+
+    optimizer: str
+    list_id: str
+    draw_index: int
+    sampler_seed: int
+    fixed_json: str
+    sampled_json: str
+    params_hash: str
+    raw_json: str
+    implementation: str
+    version: str
+    groups_json: str
+    draw_order: tuple[str, ...]
+    seed_rule: str = SEED_RULE
+
+    def bind(self, dataset: str, model: str) -> Candidate:
+        triple = Triple(dataset, model, self.optimizer)
+        fields = asdict(self)
+        fields.pop("optimizer")
+        return Candidate(triple, candidate_id=digest((triple, self.list_id, self.draw_index)), **fields)
+
+
+def grid_id(cfg: EarlySelectionConfig, optimizer: str) -> str:
+    """Identify a sampling recipe independently of dataset, model, noise and training seeds."""
+    search = cfg.experiment.search
+    if search.sampler_version != optuna.__version__:
+        raise ValueError(f"search.sampler_version requires Optuna {search.sampler_version}, found {optuna.__version__}")
+    method = cfg.components.optimizers[optimizer]
+    return digest(
+        (
+            SEED_RULE,
+            optimizer,
+            search.model_dump(),
+            method.model_dump(exclude_none=True),
+            VERSIONS[method.implementation],
+        )
+    )
+
+
+def draw_grid(cfg: EarlySelectionConfig, optimizer: str) -> list[OptimizerDraw]:
+    """Sample a single ordered optimizer grid. Larger budgets preserve the same prefix."""
+    list_id = grid_id(cfg, optimizer)
+    count = cfg.experiment.search.candidates_per_triple
+    method = cfg.components.optimizers[optimizer]
+    impl = method.implementation
+    revision = VERSIONS[impl]
+    fixed = method.fixed.model_dump(exclude_none=True)
+    groups = method.groups.model_dump() if method.groups else {}
+    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=method.seed))
+    results: list[OptimizerDraw] = []
+    seen: set[str] = set()
+    for _ in range(count * 10):
+        trial = study.ask()
+        raw = {}
+        sampled = {}
+        for key in method.draw_order:
+            mode, lo, hi = method.space[key]
+            value = trial.suggest_float(key, float(lo), float(hi))
+            raw[key] = value
+            sampled[key] = 10.0**value if mode == "pow10_uniform" else value
+        params_hash = digest((impl, revision, fixed, groups, sampled))
+        if params_hash in seen:
+            continue
+        seen.add(params_hash)
+        results.append(
+            OptimizerDraw(
+                optimizer,
+                list_id,
+                trial.number,
+                method.seed,
+                canonical(fixed),
+                canonical(sampled),
+                params_hash,
+                canonical(raw),
+                impl,
+                revision,
+                canonical(groups),
+                tuple(method.draw_order),
+            )
+        )
+        if len(results) == count:
+            return results
+    raise ValueError(f"{optimizer}: failed to sample enough unique candidates")
+
+
+def draw_candidates(cfg: EarlySelectionConfig, triple: Triple) -> list[Candidate]:
+    """Bind the optimizer stream to a single pair for standalone checks."""
+    return [point.bind(triple.dataset, triple.model) for point in draw_grid(cfg, triple.optimizer)]

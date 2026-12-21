@@ -689,6 +689,8 @@ def test_device_propagates_to_queue(tmp_path, monkeypatch, cuda):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "test GPU")
+    # CUDA builds of PyTorch probe physical GPUs when reading the cuDNN version.
+    monkeypatch.setattr(torch.backends.cudnn, "version", lambda: 91100)
     data = SimpleNamespace(
         manifest=SimpleNamespace(
             data_id="dataset",
@@ -715,6 +717,7 @@ def test_device_propagates_to_queue(tmp_path, monkeypatch, cuda):
         assert inputs is data and only is None
         versions = read_json(folder / "versions.json")
         assert versions.get("gpu") == ("test GPU" if cuda else None)
+        assert versions.get("cudnn") == (91100 if cuda else None)
         for phase in ("screen", "recheck", "confirm"):
             job = build_fit_spec(cfg, data, execution, phase, items[0], "no_noise", 1)
             assert job.execution["device"] == expected
